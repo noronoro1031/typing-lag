@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>遅延・逐次表示入力（押してる間だけ通常）</title>
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 32px; }
+    .box { max-width: 820px; }
+    .controls {
+      display: flex; gap: 12px; flex-wrap: wrap; align-items: end;
+      margin-bottom: 12px;
+    }
+    .control { display: grid; gap: 6px; }
+    label { font-size: 13px; color: #444; }
+    input[type="number"]{
+      width: 190px;
+      padding: 10px 12px;
+      border: 1px solid #bbb;
+      border-radius: 10px;
+      font-size: 14px;
+      box-sizing: border-box;
+    }
+    button{
+      padding: 10px 12px;
+      border: 1px solid #bbb;
+      border-radius: 10px;
+      background: #fff;
+      cursor: pointer;
+      user-select: none;
+    }
+    #boostBtn.isDown {
+      border-color: #666;
+      box-shadow: 0 0 0 2px rgba(0,0,0,0.08) inset;
+    }
+    .hint { font-size: 12px; color: #666; margin-top: 6px; }
+
+    .stack { position: relative; width: 100%; margin-top: 14px; }
+    #display {
+      width: 100%;
+      min-height: 220px;
+      padding: 14px;
+      font-size: 16px;
+      line-height: 1.6;
+      border: 1px solid #999;
+      border-radius: 12px;
+      box-sizing: border-box;
+      resize: vertical;
+      background: #fff;
+      white-space: pre-wrap;
+    }
+    #capture {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      padding: 14px;
+      font-size: 16px;
+      line-height: 1.6;
+      box-sizing: border-box;
+      border-radius: 12px;
+
+      opacity: 0;
+      background: transparent;
+      border: none;
+      pointer-events: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <div class="controls">
+      <div class="control">
+        <label for="delaySec">遅延（秒）</label>
+        <input id="delaySec" type="number" min="0" step="0.1" value="2.0">
+      </div>
+      <div class="control">
+        <label for="gapMs">1文字の間隔（ms）</label>
+        <input id="gapMs" type="number" min="0" step="10" value="120">
+      </div>
+
+      <button id="boostBtn" type="button">押している間は通常</button>
+      <button id="clearBtn" type="button">クリア</button>
+    </div>
+
+    <div class="hint">
+      ※「押している間は通常」を押している間は、遅延0・間隔0で即時に追いつきます。離すと元に戻ります。
+    </div>
+
+    <div class="stack">
+      <textarea id="display" readonly placeholder="ここに遅れて1文字ずつ出現します"></textarea>
+      <textarea id="capture" autocomplete="off" autocapitalize="off" spellcheck="false"
+        placeholder="（ここをクリックして入力）"></textarea>
+    </div>
+  </div>
+
+  <script>
+    const display = document.getElementById("display");
+    const capture = document.getElementById("capture");
+
+    const delaySecInput = document.getElementById("delaySec");
+    const gapMsInput = document.getElementById("gapMs");
+    const boostBtn = document.getElementById("boostBtn");
+    const clearBtn = document.getElementById("clearBtn");
+
+    let lastCaptureValue = "";
+    let composing = false;
+
+    // 次に出せる最速時刻（順番保証）
+    let nextAvailableTime = 0;
+
+    // ブースト（押してる間だけ通常）
+    let boostDown = false;
+
+    function getDelayMs() {
+      const sec = Number(delaySecInput.value);
+      return Number.isFinite(sec) && sec >= 0 ? Math.round(sec * 1000) : 2000;
+    }
+    function getGapMs() {
+      const ms = Number(gapMsInput.value);
+      return Number.isFinite(ms) && ms >= 0 ? Math.round(ms) : 120;
+    }
+
+    function effectiveDelayMs() {
+      return boostDown ? 0 : getDelayMs();
+    }
+    function effectiveGapMs() {
+      return boostDown ? 0 : getGapMs();
+    }
+
+    function forceCaretToEnd() {
+      const len = capture.value.length;
+      capture.setSelectionRange(len, len);
+    }
+
+    function scheduleAt(deltaCharOp) {
+      const now = Date.now();
+      const baseDelay = effectiveDelayMs();
+      const gap = effectiveGapMs();
+
+      const scheduledAt = Math.max(now + baseDelay, nextAvailableTime);
+      nextAvailableTime = scheduledAt + gap;
+
+      setTimeout(() => {
+        deltaCharOp();
+        display.scrollTop = display.scrollHeight;
+      }, Math.max(0, scheduledAt - now));
+    }
+
+    function scheduleInsertChar(ch) {
+      scheduleAt(() => { display.value += ch; });
+    }
+    function scheduleBackspace() {
+      scheduleAt(() => { display.value = display.value.slice(0, -1); });
+    }
+
+    // 末尾差分だけ処理（途中編集は巻き戻し）
+    function handleTailDiff(prev, now) {
+      if (now.startsWith(prev)) {
+        const added = now.slice(prev.length);
+        for (const ch of added) {
+          if (ch === "\r") continue;
+          scheduleInsertChar(ch);
+        }
+        return;
+      }
+
+      if (prev.startsWith(now)) {
+        const removed = prev.length - now.length;
+        for (let i = 0; i < removed; i++) scheduleBackspace();
+        return;
+      }
+
+      // 途中編集は無効化（表示は守る）
+      capture.value = prev;
+      forceCaretToEnd();
+    }
+
+    capture.addEventListener("input", () => {
+      if (composing) return;
+      const now = capture.value;
+      const prev = lastCaptureValue;
+
+      handleTailDiff(prev, now);
+
+      lastCaptureValue = capture.value;
+      forceCaretToEnd();
+    });
+
+    capture.addEventListener("compositionstart", () => { composing = true; });
+    capture.addEventListener("compositionend", () => {
+      composing = false;
+      const now = capture.value;
+      const prev = lastCaptureValue;
+
+      handleTailDiff(prev, now);
+
+      lastCaptureValue = capture.value;
+      forceCaretToEnd();
+    });
+
+    // カーソル移動を抑制（末尾固定）
+    capture.addEventListener("keydown", (e) => {
+      const blocked = ["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End","PageUp","PageDown"];
+      if (blocked.includes(e.key)) {
+        e.preventDefault();
+        forceCaretToEnd();
+      }
+    });
+    capture.addEventListener("mouseup", () => forceCaretToEnd());
+
+    // “1つの欄”っぽく
+    display.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      capture.focus();
+      forceCaretToEnd();
+    });
+
+    // --- ブーストボタン挙動（押してる間だけ ON） ---
+    function setBoost(on) {
+      boostDown = on;
+      boostBtn.classList.toggle("isDown", on);
+
+      // 押した瞬間に「待ち行列」を即時モードで詰めていけるようにするため、
+      // nextAvailableTime を “今” に戻して、以降の予約を詰める。
+      if (on) nextAvailableTime = Date.now();
+    }
+
+    boostBtn.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      setBoost(true);
+      boostBtn.setPointerCapture?.(e.pointerId);
+    });
+
+    boostBtn.addEventListener("pointerup", () => setBoost(false));
+    boostBtn.addEventListener("pointercancel", () => setBoost(false));
+    boostBtn.addEventListener("pointerleave", () => {
+      // 押しっぱなしで外に出た時も解除したいなら有効
+      if (boostDown) setBoost(false);
+    });
+
+    // クリア
+    clearBtn.addEventListener("click", () => {
+      display.value = "";
+      capture.value = "";
+      lastCaptureValue = "";
+      nextAvailableTime = 0;
+      capture.focus();
+      forceCaretToEnd();
+    });
+
+    capture.focus();
+    forceCaretToEnd();
+  </script>
+</body>
+</html>
